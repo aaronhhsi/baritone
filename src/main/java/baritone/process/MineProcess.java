@@ -59,6 +59,8 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
     private Map<BlockPos, Long> anticipatedDrops;
     private BlockPos branchPoint;
     private GoalRunAway branchPointRunaway;
+    private int branchDx, branchDz; // legit strip-mine: locked cardinal tunnel direction
+    private BlockPos legitTarget; // legit mode: the single ore we've committed to mining
     private int desiredQuantity;
     private int tickCount;
 
@@ -185,42 +187,54 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
             CalculationContext context = new CalculationContext(baritone);
             List<BlockPos> locs2 = prune(context, new ArrayList<>(locs), filter, Baritone.settings().mineMaxOreLocationsCount.value, blacklist, droppedItemsScan());
             // can't reassign locs, gotta make a new var locs2, because we use it in a lambda right here, and variables you use in a lambda must be effectively final
-            Goal goal = new GoalComposite(locs2.stream().map(loc -> coalesce(loc, locs2, context)).toArray(Goal[]::new));
             knownOreLocations = locs2;
+            if (legit && !locs2.isEmpty()) {
+                // Commit to mining ONE ore at a time, like a player. The vibration came from
+                // re-solving a GoalComposite of EVERY visible ore each tick: when the bot is
+                // roughly equidistant between two ores, each from-scratch solve flips which is
+                // "closest". Locking onto a single nearest ore removes that flip-flop. We keep
+                // FORCE_REVALIDATE so the path is still actively driven toward the target each
+                // tick (REVALIDATE alone leaves the bot parked, committed but not pathing).
+                // Hold the target until it's actually mined out (no longer matches the filter)
+                // or proven unreachable (blacklisted), then pick the next nearest.
+                if (legitTarget == null || !filter.has(baritone.bsi.get0(legitTarget)) || blacklist.contains(legitTarget)) {
+                    legitTarget = locs2.stream()
+                            .min(Comparator.comparingDouble(ctx.playerFeet()::distSqr))
+                            .orElse(null);
+                }
+                if (legitTarget != null) {
+                    return new PathingCommand(coalesce(legitTarget, locs2, context), PathingCommandType.FORCE_REVALIDATE_GOAL_AND_PATH);
+                }
+            }
+            Goal goal = new GoalComposite(locs2.stream().map(loc -> coalesce(loc, locs2, context)).toArray(Goal[]::new));
             return new PathingCommand(goal, legit ? PathingCommandType.FORCE_REVALIDATE_GOAL_AND_PATH : PathingCommandType.REVALIDATE_GOAL_AND_PATH);
         }
         // we don't know any ore locations at the moment
         if (!legit && !Baritone.settings().exploreForBlocks.value) {
             return null;
         }
-        // only when we should explore for blocks or are in legit mode we do this
+        // No ore in sight: STRIP MINE. The stock GoalRunAway here (with an always-false
+        // isInGoal and a NEGATIVE_INFINITY heuristic) gives the pathfinder no direction or
+        // gradient, so the bot just freezes once visible ore is exhausted. Replace it with
+        // a straight tunnel: lock a cardinal direction from the bot's facing and head for a
+        // far block at the mining Y. Baritone tunnels toward it (breaking stone, staying
+        // level since allowDownward=false), and the ore it exposes on the tunnel walls is
+        // picked up by the visible-ore branch above. This is what a player does to find ore.
         int y = Baritone.settings().legitMineYLevel.value;
         if (branchPoint == null) {
-            /*if (!baritone.getPathingBehavior().isPathing() && playerFeet().y == y) {
-                // cool, path is over and we are at desired y
-                branchPoint = playerFeet();
-                branchPointRunaway = null;
-            } else {
-                return new GoalYLevel(y);
-            }*/
             branchPoint = ctx.playerFeet();
+            net.minecraft.core.Direction facing = ctx.player().getDirection();
+            branchDx = facing.getStepX();
+            branchDz = facing.getStepZ();
         }
-        // TODO shaft mode, mine 1x1 shafts to either side
-        // TODO also, see if the GoalRunAway with maintain Y at 11 works even from the surface
-        if (branchPointRunaway == null) {
-            branchPointRunaway = new GoalRunAway(1, y, branchPoint) {
-                @Override
-                public boolean isInGoal(int x, int y, int z) {
-                    return false;
-                }
-
-                @Override
-                public double heuristic() {
-                    return Double.NEGATIVE_INFINITY;
-                }
-            };
-        }
-        return new PathingCommand(branchPointRunaway, PathingCommandType.REVALIDATE_GOAL_AND_PATH);
+        // Far target (256 blocks) straight ahead at the mining Y => effectively tunnels
+        // until ore is found or the requested quantity is collected. FORCE_REVALIDATE keeps
+        // the dig actively driven each tick.
+        BlockPos stripTarget = new BlockPos(
+                branchPoint.getX() + branchDx * 256,
+                y,
+                branchPoint.getZ() + branchDz * 256);
+        return new PathingCommand(new GoalBlock(stripTarget), PathingCommandType.FORCE_REVALIDATE_GOAL_AND_PATH);
     }
 
     private void rescan(List<BlockPos> already, CalculationContext context) {
@@ -513,6 +527,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         this.blacklist = new ArrayList<>();
         this.branchPoint = null;
         this.branchPointRunaway = null;
+        this.legitTarget = null;
         this.anticipatedDrops = new HashMap<>();
         if (filter != null) {
             rescan(new ArrayList<>(), new CalculationContext(baritone));
